@@ -29,3 +29,6 @@ out/
 .idea/
 *.iml
 .DS_Store
+
+# Application data (generated at runtime, not source)
+*.aof

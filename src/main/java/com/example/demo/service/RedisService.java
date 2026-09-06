@@ -1,57 +1,53 @@
 package com.example.demo.service;
 
+import com.example.demo.store.KeyValueStore;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 public class RedisService {
 
-    private final ConcurrentHashMap<String,String> map;
-    private final ConcurrentHashMap<String,Long> timeToLeave;
+    private final KeyValueStore store;
     private final AofService aof;
 
     public RedisService(AofService aof) {
-        this.map = new ConcurrentHashMap<>();;
-        this.timeToLeave = new ConcurrentHashMap<>();
+        this.store = new KeyValueStore();
         this.aof = aof;
     }
 
-    public synchronized void set(String key,String value, String expiresIn) throws IOException {
-        long ttl = -1;
-        if(expiresIn!=null && !expiresIn.isEmpty()){
-            ttl = convert_to_unix(expiresIn);
-            timeToLeave.put(key,ttl);
-        } else {
-            timeToLeave.remove(key);
-        }
-        aof.append("SET " + key + " " + value + " " + ttl);
-        map.put(key,value);
+    // Used by the REST API, which expresses TTL as "<amount>.<unit>" (e.g. "10.seconds")
+    public void set(String key, String value, String expiresIn) throws IOException {
+        Long ttl = (expiresIn != null && !expiresIn.isEmpty()) ? convert_to_epoch_millis(expiresIn) : null;
+        persistAndStore(key, value, ttl);
     }
 
-    public String get(String key) throws IOException {
-        validate_expiry(key);
-        return map.get(key);
+    // Used by the RESP SET command, which expresses TTL as an absolute unix-epoch-millisecond value
+    public void setWithAbsoluteExpiry(String key, String value, Long expiresAtEpochMillis) throws IOException {
+        persistAndStore(key, value, expiresAtEpochMillis);
     }
 
-    public synchronized void delete(String key) throws IOException {
+    private void persistAndStore(String key, String value, Long ttl) throws IOException {
+        aof.append("SET " + key + " " + value + " " + (ttl == null ? -1 : ttl));
+        store.set(key, value, ttl);
+    }
+
+    public String get(String key) {
+        return store.get(key);
+    }
+
+    public boolean exists(String key) {
+        return store.exists(key);
+    }
+
+    public boolean delete(String key) throws IOException {
         aof.append("DEL " + key);
-        map.remove(key);
+        return store.delete(key);
     }
 
-    private void validate_expiry(String key) throws IOException {
-        long currentUnixSeconds = Instant.now().getEpochSecond();
-        long expiresIn = timeToLeave.get(key);
-        if(currentUnixSeconds > expiresIn){
-            timeToLeave.remove(key);
-            delete(key);
-        }
-    }
-
-    private long convert_to_unix(String expiresIn){
+    private long convert_to_epoch_millis(String expiresIn){
         String[] unixTime = expiresIn.split("\\.");
         int time = Integer.valueOf(unixTime[0]);
         String duration = unixTime[1];
@@ -59,22 +55,22 @@ public class RedisService {
 
         switch(duration){
             case "seconds":
-                ttl = Instant.now().plus(Duration.ofSeconds(time)).getEpochSecond();
+                ttl = Instant.now().plus(Duration.ofSeconds(time)).toEpochMilli();
                 break;
             case "minutes":
-                ttl = Instant.now().plus(Duration.ofMinutes(time)).getEpochSecond();
+                ttl = Instant.now().plus(Duration.ofMinutes(time)).toEpochMilli();
                 break;
             case "hours":
-                ttl = Instant.now().plus(Duration.ofHours(time)).getEpochSecond();
+                ttl = Instant.now().plus(Duration.ofHours(time)).toEpochMilli();
                 break;
             case "days":
-                ttl = Instant.now().plus(Duration.ofDays(time)).getEpochSecond();
+                ttl = Instant.now().plus(Duration.ofDays(time)).toEpochMilli();
                 break;
             case "weeks":
-                ttl = Instant.now().plus(Duration.ofDays(time* 7L)).getEpochSecond();
+                ttl = Instant.now().plus(Duration.ofDays(time* 7L)).toEpochMilli();
                 break;
             case "months":
-                ttl = Instant.now().plus(Duration.ofDays(time* 30L)).getEpochSecond();
+                ttl = Instant.now().plus(Duration.ofDays(time* 30L)).toEpochMilli();
                 break;
         }
         return ttl;
@@ -93,22 +89,12 @@ public class RedisService {
                 String value = parts[2];
                 long ttl = Long.parseLong(parts[3]);
 
-                map.put(key, value);
-
-                if (ttl != -1) {
-                    if (Instant.now().getEpochSecond() < ttl) {
-                        timeToLeave.put(key, ttl);
-                    } else {
-                        map.remove(key);
-                    }
-                }
+                store.set(key, value, ttl == -1 ? null : ttl);
 
             } else if (operation.equals("DEL")) {
 
                 String key = parts[1];
-
-                map.remove(key);
-                timeToLeave.remove(key);
+                store.delete(key);
             }
         });
     }

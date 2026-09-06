@@ -5,10 +5,31 @@ A lightweight Redis-like in-memory key-value store built with **Java and Spring 
 The project is built from scratch to understand how Redis works internally, including:
 
 * In-memory key-value storage
-* REST APIs for `SET`, `GET`, and `DELETE`
-* TTL (Time To Live)
+* The RESP protocol over raw TCP, spoken by real Redis clients
+* A REST API for `SET`, `GET`, and `DELETE`
+* A `Command` abstraction and command registry (like Redis's own command dispatch)
+* TTL (Time To Live), with millisecond precision
 * Append Only File (AOF) persistence
 * Data recovery when the application restarts
+* Concurrent handling of multiple clients
+
+---
+
+## Two ways in
+
+The store is reachable two ways, both backed by the same in-memory data:
+
+```text
+                     +----------------+
+  TCP / RESP  ------>|                |
+  (port 6379)        |   RedisService |------> KeyValueStore
+                      |                |------> AofService (redis.aof)
+  HTTP / JSON ------->|                |
+  (port 8080)         +----------------+
+```
+
+* **TCP on port 6379** speaks the real [RESP protocol](https://redis.io/docs/latest/develop/reference/protocol-spec/), the same wire format `redis-cli` and every Redis client library use.
+* **HTTP on port 8080** is the original REST API from the first phase of the project, kept for convenience (`curl`-friendly, no RESP client needed).
 
 ---
 
@@ -16,31 +37,86 @@ The project is built from scratch to understand how Redis works internally, incl
 
 ### 1. In-Memory Key-Value Store
 
-Data is stored in memory using Java's `ConcurrentHashMap`.
+Data is stored in memory in a single `ConcurrentHashMap`, keyed by the string key, where each entry holds both the value and its (optional) expiration:
 
 ```text
-key -> value
+key -> (value, expiresAtEpochMillis)
 ```
 
 Example:
 
 ```text
-name -> aniket
-age  -> 30
+name -> ("aniket", null)
+session -> ("abc123", 1788600000000)
+```
+
+Keeping the value and its expiry in one entry (instead of two separate maps) means every operation is a single atomic map access — see [Design Decisions](#design-decisions).
+
+---
+
+### 2. RESP / TCP commands
+
+Connect with any RESP client (`redis-cli`, or raw `nc`/socket code) on port `6379`.
+
+#### PING
+
+```text
+> PING
+PONG
+```
+
+#### SET
+
+```text
+SET key value [EX seconds | PX milliseconds]
+```
+
+```text
+> SET name aniket
+OK
+> SET session abc123 EX 3600
+OK
+> SET session abc123 PX 500
+OK
+```
+
+#### GET
+
+```text
+> GET name
+"aniket"
+> GET missing
+(nil)
+```
+
+#### DEL
+
+```text
+> DEL name session missing
+(integer) 2
+```
+
+Returns the number of keys that actually existed and were removed.
+
+Unknown commands and malformed arguments get a RESP error reply, e.g.:
+
+```text
+> FOOBAR
+(error) ERR unknown command 'FOOBAR'
+> SET onlykey
+(error) ERR wrong number of arguments for 'set' command
 ```
 
 ---
 
-### 2. SET
+### 3. REST API
 
-Store a key-value pair.
+#### SET
 
 ```http
 POST /set
 Content-Type: application/json
 ```
-
-Request:
 
 ```json
 {
@@ -51,23 +127,15 @@ Request:
 
 The data is stored in memory and the operation is appended to the AOF file.
 
----
-
-### 3. GET
-
-Retrieve a value by key.
+#### GET
 
 ```http
 GET /get/{key}
 ```
 
-Example:
-
 ```http
 GET /get/name
 ```
-
-Response:
 
 ```text
 aniket
@@ -75,17 +143,11 @@ aniket
 
 Before returning the value, the application checks whether the key has expired.
 
----
-
-### 4. DELETE
-
-Delete a key.
+#### DELETE
 
 ```http
 DELETE /del/{key}
 ```
-
-Example:
 
 ```http
 DELETE /del/name
@@ -97,9 +159,16 @@ The key is removed from memory and a `DEL` operation is written to the AOF.
 
 # TTL Support
 
-Keys can optionally have an expiration time.
+Keys can optionally have an expiration.
 
-Example:
+**Via RESP**, using `EX` (seconds) or `PX` (milliseconds):
+
+```text
+SET session abc123 EX 3600
+SET session abc123 PX 500
+```
+
+**Via REST**, using a `"<amount>.<unit>"` string:
 
 ```json
 {
@@ -109,7 +178,7 @@ Example:
 }
 ```
 
-Supported durations:
+Supported units:
 
 ```text
 seconds
@@ -120,29 +189,29 @@ weeks
 months
 ```
 
-The expiration time is converted into an absolute Unix timestamp and stored in memory.
+Both paths converge on the same internal representation: an **absolute Unix timestamp in milliseconds**, computed once at write time and stored alongside the value.
 
 ```text
-timeToLeave
-
-key      -> expiration timestamp
-session  -> 1786812345
+key      -> expiresAtEpochMillis
+session  -> 1788600000000
 ```
 
-When the key is accessed, its expiration timestamp is checked.
+Storing an absolute deadline (rather than a remaining duration) keeps expiration checks a simple comparison, and storing it in **milliseconds** (rather than seconds) is what makes sub-second TTLs like `PX 500` actually work — truncating to whole seconds would make anything under 1000ms expire immediately.
 
-If the key has expired:
+When the key is accessed, its expiration timestamp is checked lazily:
 
 ```text
 GET
  |
  v
-Check TTL
+Check expiry
  |
- +---- expired ----> delete key
+ +---- expired ----> remove key, return nil
  |
  +---- valid ------> return value
 ```
+
+This check-and-remove happens atomically per key (see [Design Decisions](#design-decisions)), so concurrent readers of an expiring key can't observe a half-expired state.
 
 ---
 
@@ -161,11 +230,11 @@ For example:
 ```text
 SET name aniket -1
 SET age 30 -1
-SET session abc123 1786812345
+SET session abc123 1788600000000
 DEL age
 ```
 
-The last value in a `SET` command represents the expiration timestamp.
+The last value in a `SET` command represents the expiration timestamp **in epoch milliseconds**.
 
 `-1` means that the key has no expiration.
 
@@ -217,7 +286,7 @@ Read redis.aof
 Replay commands
         |
         v
-Rebuild in-memory maps
+Rebuild in-memory store
         |
         v
 Application ready
@@ -266,10 +335,10 @@ TTL information is also stored in the AOF.
 For example:
 
 ```text
-SET session abc123 1786812345
+SET session abc123 1788600000000
 ```
 
-During startup, the application checks whether the expiration timestamp is still valid.
+During startup, the application checks whether the expiration timestamp is still in the future.
 
 ```text
                  Read AOF
@@ -295,34 +364,64 @@ This prevents expired keys from being restored after a restart.
 # Architecture
 
 ```text
-                    HTTP Client
-                         |
-                         v
-                +----------------+
-                | RedisController|
-                +----------------+
-                         |
-                         v
-                +----------------+
-                |  RedisService  |
-                +----------------+
-                  /            \
-                 /              \
-                v                v
-       +----------------+   +-------------+
-       | In-Memory Maps |   | AofService  |
-       +----------------+   +-------------+
-          |            |           |
-          |            |           v
-          |            |      redis.aof
-          |            |
-          v            v
-       key/value     TTL
+   RESP / TCP Client                     HTTP Client
+   (redis-cli, sockets)                  (curl, Postman)
+          |                                    |
+          v                                    v
+ +-------------------+               +-------------------+
+ |  RedisTcpServer    |               |  RedisController  |
+ |  (RespParser/      |               +-------------------+
+ |   RespEncoder)     |                         |
+ +-------------------+                         |
+          |                                    |
+          v                                    |
+ +-------------------+                         |
+ |  CommandRegistry   |                         |
+ +-------------------+                         |
+          |                                    |
+          v                                    v
+                  +----------------+
+                  |  RedisService  |
+                  +----------------+
+                    /            \
+                   /              \
+                  v                v
+        +----------------+   +-------------+
+        |  KeyValueStore |   | AofService  |
+        +----------------+   +-------------+
+                                    |
+                                    v
+                               redis.aof
 ```
+
+### RedisTcpServer
+
+Owns the raw socket layer:
+
+* Accepts connections on port `6379` on a dedicated background thread (so it never blocks Spring Boot's own startup)
+* Hands each client connection to a thread pool, so multiple clients are served concurrently
+* Uses `RespParser` to decode incoming RESP arrays into `List<String>` commands, and hands the raw reply string from `CommandRegistry` straight back over the socket
+
+### RespParser / RespEncoder
+
+The wire format layer:
+
+* `RespParser` reads a RESP array of bulk strings off the socket — the format every real Redis client sends a command as
+* `RespEncoder` produces each RESP reply type (`+simple`, `-error`, `:integer`, `$bulk`, `*array`)
+
+### Command / CommandRegistry
+
+The dispatch layer, mirroring how Redis itself routes commands:
+
+* `Command` is a one-method interface: given the arguments after the command name, produce a RESP-encoded reply
+* Each command (`PingCommand`, `GetCommand`, `SetCommand`, `DelCommand`) is its own class under `command/impl`
+* `CommandRegistry` maps the uppercased command name to its `Command` implementation and replies with a RESP error for anything unrecognized
+
+Adding a new Redis command means adding one class and one registry entry — nothing else in the TCP layer changes.
 
 ### RedisController
 
-Handles HTTP requests:
+Handles HTTP requests, the other entry point into the same store:
 
 ```text
 POST   /set
@@ -332,15 +431,18 @@ DELETE /del/{key}
 
 ### RedisService
 
-Contains the core Redis logic:
+The orchestration layer shared by both entry points:
 
-* Store values
-* Retrieve values
-* Delete values
-* Manage TTL
-* Check expiration
-* Write operations to AOF
-* Restore state from AOF
+* Translates each protocol's own TTL format (RESP's `EX`/`PX`, REST's `"<amount>.<unit>"`) into one internal representation (absolute epoch-millis)
+* Writes every mutation to the AOF before applying it
+* Restores state from the AOF on startup
+
+### KeyValueStore
+
+The actual storage engine — deliberately kept free of AOF/TTL-format/protocol concerns:
+
+* A single `ConcurrentHashMap<String, Entry>`, where `Entry` bundles a value with its (nullable) absolute expiry
+* `get`/`delete`/`exists` are single atomic map operations; expired entries are evicted lazily on access via `computeIfPresent`-style logic
 
 ### AofService
 
@@ -360,9 +462,29 @@ src
         └── com.example.demo
             │
             ├── RedisApplication.java
+            ├── RedisStartup.java
             │
             ├── controller
             │   └── RedisController.java
+            │
+            ├── tcp
+            │   └── RedisTcpServer.java
+            │
+            ├── resp
+            │   ├── RespParser.java
+            │   └── RespEncoder.java
+            │
+            ├── command
+            │   ├── Command.java
+            │   ├── CommandRegistry.java
+            │   └── impl
+            │       ├── PingCommand.java
+            │       ├── GetCommand.java
+            │       ├── SetCommand.java
+            │       └── DelCommand.java
+            │
+            ├── store
+            │   └── KeyValueStore.java
             │
             └── service
                 ├── RedisService.java
@@ -375,7 +497,21 @@ redis.aof
 
 # API Examples
 
-## SET without TTL
+## RESP (TCP, port 6379)
+
+Using `redis-cli` (or any RESP client):
+
+```bash
+redis-cli -p 6379 PING
+redis-cli -p 6379 SET name aniket
+redis-cli -p 6379 SET session abc123 EX 3600
+redis-cli -p 6379 GET name
+redis-cli -p 6379 DEL name
+```
+
+## REST (HTTP, port 8080)
+
+### SET without TTL
 
 ```bash
 curl -X POST http://localhost:8080/set \
@@ -392,9 +528,7 @@ AOF:
 SET name aniket -1
 ```
 
----
-
-## SET with TTL
+### SET with TTL
 
 ```bash
 curl -X POST http://localhost:8080/set \
@@ -409,20 +543,16 @@ curl -X POST http://localhost:8080/set \
 AOF:
 
 ```text
-SET session abc123 <expiration-timestamp>
+SET session abc123 <expiration-timestamp-millis>
 ```
 
----
-
-## GET
+### GET
 
 ```bash
 curl http://localhost:8080/get/session
 ```
 
----
-
-## DELETE
+### DELETE
 
 ```bash
 curl -X DELETE http://localhost:8080/del/session
@@ -440,9 +570,8 @@ DEL session
 
 ### Prerequisites
 
-* Java
+* Java 17+
 * Gradle
-* Spring Boot
 
 ### Start the application
 
@@ -457,33 +586,37 @@ Or build and run:
 java -jar build/libs/*.jar
 ```
 
-The application will start on:
+The application exposes:
 
 ```text
-http://localhost:8080
+TCP / RESP  -> localhost:6379   (redis-cli or any Redis client library)
+HTTP / REST -> localhost:8080   (curl, Postman, browser)
 ```
 
 ---
 
 # Persistence Flow
 
-The complete write flow is:
+The complete write flow, from either entry point, funnels through the same service:
 
 ```text
-                SET request
-                     |
-                     v
-              RedisController
-                     |
-                     v
-               RedisService
-                 /       \
-                /         \
-               v           v
-        Calculate TTL    AofService
-               |             |
-               v             v
-        Update memory    Append to disk
+   RESP command                    HTTP request
+        |                                |
+        v                                v
+CommandRegistry                  RedisController
+        |                                |
+        +----------------+---------------+
+                          |
+                          v
+                    RedisService
+                     /        \
+                    /          \
+                   v            v
+          Compute TTL       AofService
+            (epoch ms)          |
+                   |             v
+                   v        Append to disk
+             KeyValueStore
 ```
 
 The recovery flow is:
@@ -505,10 +638,12 @@ The recovery flow is:
         SET                   DEL
           |                   |
           v                   v
-    Restore memory       Remove from memory
+    Restore into          Remove from
+    KeyValueStore          KeyValueStore
           |
           v
       Check TTL
+      (skip if already expired)
 ```
 
 ---
@@ -518,7 +653,7 @@ The recovery flow is:
 The current implementation uses a simple command-based format:
 
 ```text
-SET <key> <value> <expiration-timestamp>
+SET <key> <value> <expiration-timestamp-millis>
 DEL <key>
 ```
 
@@ -527,7 +662,7 @@ Examples:
 ```text
 SET name aniket -1
 SET age 30 -1
-SET session abc123 1786812345
+SET session abc123 1788600000000
 DEL age
 ```
 
@@ -535,27 +670,11 @@ DEL age
 
 # Design Decisions
 
-### ConcurrentHashMap
+### One entry per key, not two parallel maps
 
-The in-memory database uses `ConcurrentHashMap` to provide thread-safe access to stored data.
+An earlier version of this project kept the value and its TTL in two separate `ConcurrentHashMap`s (`map` and `timeToLeave`). That's a trap: a `GET` on a key that was never given a TTL had to special-case a missing entry in the second map, and it's easy for the two maps to drift out of sync under concurrent writes. `KeyValueStore` now keeps one map of `key -> Entry(value, expiresAt)`, so every read, write, or delete is a single atomic operation on one map — there's no second map that can fall out of sync, and no null-TTL case to special-case.
 
-Two maps are maintained:
-
-```text
-map
-
-key -> value
-```
-
-and:
-
-```text
-timeToLeave
-
-key -> expiration timestamp
-```
-
-### Absolute Expiration Timestamp
+### Absolute expiration timestamp, in milliseconds
 
 Instead of storing remaining TTL:
 
@@ -563,17 +682,27 @@ Instead of storing remaining TTL:
 3600 seconds
 ```
 
-the system stores the expiration time:
+the system stores the deadline itself:
 
 ```text
-currentTime + 3600
+currentTimeMillis + 3600_000
 ```
 
-This makes expiration checks straightforward:
+which makes the expiry check a plain comparison:
 
 ```text
-currentTime > expirationTime
+currentTimeMillis >= expiresAtEpochMillis
 ```
+
+It's stored in **milliseconds**, not seconds — a `PX 500` (500ms) TTL would round down to `+0` seconds and expire immediately if the deadline were tracked at second resolution.
+
+### Command pattern for dispatch
+
+Each RESP command is its own class implementing a single-method `Command` interface, looked up by name in `CommandRegistry`. This mirrors how Redis itself dispatches commands, and means new commands don't require touching the TCP/parsing layer at all.
+
+### Thread-per-client concurrency
+
+`RedisTcpServer` accepts connections on a dedicated background thread and hands each client socket to a cached thread pool, so multiple RESP clients are served in parallel. Because `KeyValueStore`'s operations are already atomic per key via `ConcurrentHashMap`, no additional locking is needed at the storage layer for this to be safe.
 
 ---
 
@@ -583,19 +712,18 @@ This is an educational Redis implementation and does not currently implement the
 
 Some areas that can be improved include:
 
-* RESP protocol
+* Full RESP type support in the parser (currently only decodes RESP arrays of bulk strings — which is what real clients send, but the parser doesn't handle other input encodings)
 * AOF rewrite/compaction
 * AOF corruption recovery
 * Configurable `fsync` policies
-* More Redis commands
-* Persistence snapshots
+* More Redis commands (`EXISTS`, `EXPIRE`, `INCR`, `TTL`, data structures beyond strings, ...)
+* Persistence snapshots (RDB-style)
 * Replication
 * Pub/Sub
 * Transactions
 * Distributed operation
 * Authentication
 * Memory eviction policies
-* Advanced TTL handling
 
 ---
 
@@ -624,21 +752,9 @@ SET A 4
 
 An AOF rewrite can compact the file.
 
----
+### 2. More commands
 
-### 2. RESP Protocol
-
-Replace the current space-separated format:
-
-```text
-SET key value ttl
-```
-
-with Redis's RESP protocol.
-
-This would allow values containing spaces and provide a more Redis-compatible protocol.
-
----
+`EXISTS`, `EXPIRE`/`TTL`, `INCR`/`DECR`, and beyond-string data structures (lists, hashes, sets) would each slot in as a new `Command` implementation plus one registry entry.
 
 ### 3. Configurable Durability
 
@@ -660,12 +776,14 @@ This project is primarily intended to understand the internal concepts behind Re
 
 * In-memory databases
 * Hash-based key-value storage
-* TTL and expiration
+* The RESP wire protocol
+* Command dispatch (the Command pattern, as Redis itself uses it)
+* TTL and expiration, at millisecond precision
 * Append-only persistence
 * Crash recovery
 * Command replay
 * Disk durability
-* Concurrency
+* Concurrency (thread-per-client TCP servers, atomic per-key storage)
 * Persistence architecture
 
 ---
