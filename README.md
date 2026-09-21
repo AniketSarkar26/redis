@@ -15,9 +15,9 @@ The project is built from scratch to understand how Redis works internally, incl
 
 ## Demo
 
-[![Redis Clone demo video](brag-output/brag.jpg)](https://raw.githubusercontent.com/AniketSarkar26/redis/main/brag-output/brag.mp4)
+[![Redis Clone demo video](brag-output/brag.jpg)](brag-output/brag.mp4?raw=true)
 
-*Click the image to watch the demo video ([brag.mp4](https://raw.githubusercontent.com/AniketSarkar26/redis/main/brag-output/brag.mp4)).*
+*Click the image to watch the demo video ([brag.mp4](brag-output/brag.mp4?raw=true)).*
 
 ---
 
