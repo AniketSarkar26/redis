@@ -13,6 +13,12 @@ The project is built from scratch to understand how Redis works internally, incl
 * Data recovery when the application restarts
 * Concurrent handling of multiple clients
 
+## Demo
+
+[![Redis Clone demo video](brag-output/brag.jpg)](brag-output/brag.mp4)
+
+*Click the image to watch the demo video ([brag.mp4](brag-output/brag.mp4)).*
+
 ---
 
 ## Two ways in
