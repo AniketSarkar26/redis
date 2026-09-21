@@ -32,3 +32,8 @@ out/
 
 # Application data (generated at runtime, not source)
 *.aof
+
+# Demo video build files (only the final video + thumbnail are tracked)
+brag-output/*
+!brag-output/brag.mp4
+!brag-output/brag.jpg
